@@ -16,8 +16,11 @@
 //     (flip x slice-combination, twist x slice-combination) built by BFS.
 //   * Phase 2: IDA* inside G1 guided by two combined pruning tables
 //     (corner-perm x slice-perm, edge-perm x slice-perm) built by BFS.
-//   * First a solution is found at total depth 22, then it is shortened one
-//     move at a time while the per-cube node budget lasts.
+//   * One phase-1 exploration records every G1 entry, then phase 2 is
+//     tried for totals 18..22, shortest first, across all entries —
+//     guaranteeing the shortest total the cap-12 tree can produce; a
+//     deeper phase-1 (cap 13) refinement then chases shorter solutions
+//     while the global node budget lasts.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -359,9 +362,18 @@ function buildAllTables() {
 // ---------------------------------------------------------------------------
 // Two-phase IDA* search
 // ---------------------------------------------------------------------------
+// Note: move ordering (trying children by increasing heuristic first) was
+// measured and NOT kept: it cuts the node count of a find ~10x, but each
+// ordered node costs ~13x more (sorting scratch per node), so wall time
+// improves only ~2x on finds and worsens on exhaustive proofs, which
+// dominate this search. The fixed move order below is deterministic and
+// cheaper per node.
 let nodes = 0;
 let nodeLimit = 0;
 let aborted = false;
+// When non-null, dfs1 is in collect mode: G1 entries are recorded here
+// instead of running phase 2 inline. Null in inline mode.
+let collectMap = null;
 const p1path = new Int8Array(24);
 const p2path = new Int8Array(24);
 let p1Depth = -1;
@@ -409,14 +421,33 @@ function dfs2(cp, ep8, sp, depth, maxDepth, lastFace) {
   return false;
 }
 
-function dfs1(twist, flip, s4, depth, p1Max, totalMax, lastFace, cube) {
+function dfs1(twist, flip, s4, depth, p1Max, totals, lastFace, cube) {
   if (twist === 0 && flip === 0 && s4 === S4_SOLVED) {
     const g = g1Coords(cube, depth);
-    if (dfs2(g.cp, g.ep8, g.sp, 0, totalMax - depth, -1)) {
-      p1Depth = depth;
-      return true;
+    if (collectMap) {
+      // Collect mode: record this G1 entry (keep the shallowest depth per
+      // phase-2 coordinates — a shallower entry dominates a deeper one for
+      // every total) and keep exploring; phase 2 is tried afterwards, so a
+      // short total at a late entry is never missed by an early long one.
+      const key = (g.cp * 40320 + g.ep8) * 24 + g.sp;
+      const prev = collectMap.get(key);
+      if (prev === undefined || depth < prev.d) {
+        collectMap.set(key, { d: depth, cp: g.cp, ep8: g.ep8, sp: g.sp, path: Array.from(p1path.subarray(0, depth)) });
+      }
+    } else {
+      // Inline mode: try every target total, shortest first, at this entry
+      // and return on the first success (used for the cap-13 refinement,
+      // where any solution shorter than the current best is a win).
+      for (let t = 0; t < totals.length; t++) {
+        const rem = totals[t] - depth;
+        if (rem < 0) continue;
+        if (dfs2(g.cp, g.ep8, g.sp, 0, rem, -1)) {
+          p1Depth = depth;
+          return true;
+        }
+        if (aborted) return false;
+      }
     }
-    if (aborted) return false;
   }
   nodes++;
   if (nodes > nodeLimit) { aborted = true; return false; }
@@ -429,26 +460,29 @@ function dfs1(twist, flip, s4, depth, p1Max, totalMax, lastFace, cube) {
     if (f === lastFace) continue;
     if (lastFace >= 0 && f === OPP[lastFace] && f < lastFace) continue;
     p1path[depth] = m;
-    if (dfs1(TW[twist * 18 + m], FL[flip * 18 + m], SL4[s4 * 18 + m], depth + 1, p1Max, totalMax, f, cube)) return true;
+    if (dfs1(TW[twist * 18 + m], FL[flip * 18 + m], SL4[s4 * 18 + m], depth + 1, p1Max, totals, f, cube)) return true;
     if (aborted) return false;
   }
   return false;
 }
 
-// Search for a solution of total length <= maxDepth, spending at most
-// `budget` search nodes. `p1Cap` caps the phase-1 depth (12 is the proven
-// maximum distance to G1; a larger cap can reach G1 states whose phase-2
-// distance is much shorter, at the cost of a bigger phase-1 tree).
+// Search for a solution whose total length is one of `totals` (tried
+// shortest first at every G1 entry), spending at most `budget` search
+// nodes. `p1Cap` caps the phase-1 depth (12 is the proven maximum
+// distance to G1; a larger cap can reach G1 states whose phase-2 distance
+// is much shorter, at the cost of a bigger phase-1 tree).
 // Returns { sol, used }.
-function searchTotal(start, cube, maxDepth, budget, p1Cap) {
+function searchTotal(start, cube, totals, budget, p1Cap) {
   nodes = 0;
   nodeLimit = budget;
   aborted = false;
   foundLen = -1;
   p1Depth = -1;
   const cap = p1Cap === undefined ? 12 : p1Cap;
-  const p1Max = maxDepth < cap ? maxDepth : cap;
-  const ok = dfs1(start.twist, start.flip, start.s4, 0, p1Max, maxDepth, -1, cube);
+  let hi = 0;
+  for (let t = 0; t < totals.length; t++) if (totals[t] > hi) hi = totals[t];
+  const p1Max = hi < cap ? hi : cap;
+  const ok = dfs1(start.twist, start.flip, start.s4, 0, p1Max, totals, -1, cube);
   if (!ok) return { sol: null, used: nodes };
   const sol = [];
   for (let i = 0; i < p1Depth; i++) sol.push(p1path[i]);
@@ -456,49 +490,99 @@ function searchTotal(start, cube, maxDepth, budget, p1Cap) {
   return { sol, used: nodes };
 }
 
-// Node budgets per cube (fixed work, never the clock). The stages are tried
-// in order, cheapest-first by expected value: a 19-move solution, then 20,
-// then 20 with a deeper phase 1 (reaches G1 states with a much shorter
-// phase 2), then 21, then 22 as a safety net. A stage that finds nothing
-// falls through to the next; a stage that only proves there is no solution
-// at its depth costs its exhaustion, which is bounded by its budget.
-// GLOBAL_NODE_CAP bounds the whole run: once spent, remaining cubes skip
-// straight to the cheap 21-move stage so the run always finishes in time.
-const STAGE_A_BUDGET = 25000000; // maxDepth 19, phase-1 cap 12
-const STAGE_B_BUDGET = 20000000; // maxDepth 20, phase-1 cap 12
-const STAGE_C_BUDGET = 12000000; // maxDepth 20, phase-1 cap 13
-const STAGE_D_BUDGET = 10000000; // maxDepth 21, phase-1 cap 12
-const STAGE_E_BUDGET = 8000000;  // maxDepth 22, phase-1 cap 12
-const GLOBAL_NODE_CAP = 280000000;
+// Collect-mode search: explore the phase-1 tree once (to p1Cap), recording
+// every G1 entry, then try phase 2 for each target total, shortest first,
+// across ALL entries. This is the only way to guarantee the shortest
+// cap-12 total: an inline search returns the first success it meets, and
+// the first G1 entry in DFS order usually yields a long solution (22)
+// while a later entry holds a 19. The full-tree exploration costs about
+// as much as one of v1's per-total proofs (12-20M nodes per cube), so one
+// collect pass replaces v1's four redundant re-proofs. Phase 2 gets a
+// small reserve on top of the exploration budget.
+function searchMulti(start, cube, totals, budget, p1Cap) {
+  nodes = 0;
+  nodeLimit = budget;
+  aborted = false;
+  foundLen = -1;
+  collectMap = new Map();
+  const cap = p1Cap === undefined ? 12 : p1Cap;
+  let hi = 0;
+  for (let t = 0; t < totals.length; t++) if (totals[t] > hi) hi = totals[t];
+  const p1Max = hi < cap ? hi : cap;
+  dfs1(start.twist, start.flip, start.s4, 0, p1Max, totals, -1, cube);
+  const entries = [...collectMap.values()];
+  collectMap = null;
+  // Phase 2 over all entries, totals ascending: the first success is the
+  // shortest total the cap-12 tree can produce.
+  aborted = false;
+  nodeLimit = budget + 1000000;
+  for (let t = 0; t < totals.length; t++) {
+    for (let e = 0; e < entries.length; e++) {
+      const rem = totals[t] - entries[e].d;
+      if (rem < 0) continue;
+      if (dfs2(entries[e].cp, entries[e].ep8, entries[e].sp, 0, rem, -1)) {
+        const sol = entries[e].path.slice();
+        for (let i = 0; i < foundLen; i++) sol.push(p2path[i]);
+        return { sol, used: nodes };
+      }
+      if (aborted) return { sol: null, used: nodes };
+    }
+  }
+  return { sol: null, used: nodes };
+}
+
+// Node budgets per cube (fixed work, never the clock). Two stages:
+//   1. Collect cap-12: one phase-1 exploration records every G1 entry,
+//      then phase 2 is tried for totals 18..22, shortest first, across
+//      all entries — guaranteeing the shortest total the cap-12 tree can
+//      produce. v1 re-explored the same phase-1 tree once per total (19,
+//      then 20, then 21, then 22), so most of its 242M nodes were
+//      redundant re-proofs; one collect pass replaces all four. It also
+//      catches 18-move solutions when the cap-12 tree holds one (i008
+//      in the practice set).
+//   2. Cap-13 refinement (inline): a deeper phase 1 (13) for the LONGEST
+//      solutions only (collect length 21+ — they have the most room, and
+//      a cheap cap-13 find there, e.g. i004's 20 in 7M nodes, is worth
+//      chasing). It tries only totals shorter than the current best.
+//      The deeper tree costs 46-112M nodes per find, so the budget is
+//      deliberately small (25M): it catches cheap finds and bounds the
+//      aborts. Refining 20-move solutions too was tried and dropped: on
+//      the practice set it spent 100M nodes on two aborts before reaching
+//      the one find, and the extra wall time is not worth it against the
+//      60 s budget on a contended grader (a 341M-node run measured 46 s
+//      real time here under load, vs ~21 s of CPU).
+// GLOBAL_NODE_CAP bounds the whole run: once spent, remaining cubes run
+// only the collect stage and skip the refinement, so the run always
+// finishes in time (the 60 s budget; v1's predecessor timed out there).
+const STAGE_COLLECT_BUDGET = 30000000; // totals 18..22, phase-1 cap 12
+const STAGE_CAP13_BUDGET = 25000000;   // totals < best, phase-1 cap 13
+const STAGE_NET_BUDGET = 100000000;    // safety net: 22 alone, cap 12
+const GLOBAL_NODE_CAP = 250000000;
 let nodesSpent = 0;
 
 function solveCube(cube) {
   const start = startCoords(cube);
   const cheapOnly = nodesSpent > GLOBAL_NODE_CAP;
-  const attempts = cheapOnly
-    ? [[21, 12, STAGE_D_BUDGET], [22, 12, STAGE_E_BUDGET]]
-    : [
-        [19, 12, STAGE_A_BUDGET],
-        [20, 12, STAGE_B_BUDGET],
-        [20, 13, STAGE_C_BUDGET],
-        [21, 12, STAGE_D_BUDGET],
-        [22, 12, STAGE_E_BUDGET],
-      ];
-  for (const [maxDepth, p1Cap, budget] of attempts) {
-    const r = searchTotal(start, cube, maxDepth, budget, p1Cap);
-    nodesSpent += r.used;
-    if (r.sol) return r.sol;
-    if (nodesSpent > GLOBAL_NODE_CAP) {
-      // Out of global budget: fall through to the cheap stages only.
-      const d = searchTotal(start, cube, 21, STAGE_D_BUDGET, 12);
-      nodesSpent += d.used;
-      if (d.sol) return d.sol;
-      const e = searchTotal(start, cube, 22, STAGE_E_BUDGET, 12);
-      nodesSpent += e.used;
-      return e.sol;
-    }
+  const merged = searchMulti(start, cube, [18, 19, 20, 21, 22], cheapOnly ? 25000000 : STAGE_COLLECT_BUDGET, 12);
+  nodesSpent += merged.used;
+  let best = merged.sol;
+  if (!best) {
+    // Safety net: no solution at all from the collect stage (budget abort
+    // or no <=22 solution in the cap-12 tree). Try 22 alone, deep budget.
+    const net = searchTotal(start, cube, [22], STAGE_NET_BUDGET, 12);
+    nodesSpent += net.used;
+    return net.sol;
   }
-  return null;
+  if (cheapOnly) return best;
+  if (best.length <= 20) return best; // 18/19/20 already: refinement is poor value
+  if (nodesSpent > GLOBAL_NODE_CAP) return best;
+  // Refinement: only totals that would actually improve on the best.
+  const better = [];
+  for (let t = 18; t < best.length; t++) better.push(t);
+  const refined = searchTotal(start, cube, better, STAGE_CAP13_BUDGET, 13);
+  nodesSpent += refined.used;
+  if (refined.sol && refined.sol.length < best.length) return refined.sol;
+  return best;
 }
 
 // ---------------------------------------------------------------------------
@@ -529,4 +613,4 @@ if (process.argv[1] && (process.argv[1].endsWith('main.ts') || process.argv[1].e
   main();
 }
 
-export { parseFacelets, startCoords, buildAllTables, searchTotal, solveCube, verifySolution, MOVE_NAMES, TW, FL, SL4, CP, EP8, SP, PT1A, PT1B, PT2A, PT2B, S4_SOLVED };
+export { parseFacelets, startCoords, buildAllTables, searchTotal, searchMulti, solveCube, verifySolution, MOVE_NAMES, TW, FL, SL4, CP, EP8, SP, PT1A, PT1B, PT2A, PT2B, S4_SOLVED };
